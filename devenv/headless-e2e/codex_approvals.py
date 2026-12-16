@@ -53,7 +53,8 @@ def main(binary):
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         runtime.RELAY_PORT, runtime.WORKSPACE = server.server_port, str(workspace)
-        (home / "config.toml").write_text(runtime.config_toml())
+        # Keep this loopback fixture offline: disable startup curated-plugin Git sync.
+        (home / "config.toml").write_text(runtime.config_toml() + "\n[features]\nplugins = false\n")
         env = {"HOME": str(root), "CODEX_HOME": str(home), "PATH": "/usr/local/bin:/usr/bin:/bin", "SHELL": "/bin/bash"}
         requests, events = [], []
 

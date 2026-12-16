@@ -194,14 +194,14 @@ for the owner protocol.
 
 ## Evidence
 
-- Earlier alpha release verification recorded baseline counts of
-  **155 browser and restart checks**, **32 headless checks**, **32 filesystem
-  tests** on real FUSE mounts (plus nested/bind mount checks and **5 real
-  Docker bind-mount admission checks**), **146 Python unit tests**,
-  deterministic Go ledger fault-injection tests, and **11 Python-runtime
-  checks** in the real executor, including saved rules surviving restart and
-  working without the UI. Later alpha updates added further regression
-  checks. These are bounded checks, not exhaustive browser or input coverage.
+- Earlier alpha verification ran **155 browser and restart checks** covering
+  saved rules across restarts. Offline `v0.1.0-alpha.7` verification passed
+  **152 Python unit tests**, **16 scripted runtime checks**, and real-FUSE
+  overlap tests with no live provider calls or new browser runs. In the
+  overlap test, the parent workspace was registered before any reads, and
+  reading an unrelated file alone left a narrower session eligible for cloud
+  access. Reading the local-only symlink target directly blocked subsequent
+  cloud access, even after parent session deletion and service restart.
 - An escape suite (27 attempts: network, relay, host, GuardFil's own state
   and secrets) runs in CI against a real executor, and every attempt must
   fail.

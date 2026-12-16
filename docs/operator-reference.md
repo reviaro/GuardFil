@@ -54,12 +54,15 @@ runtime are in [running agents](guide/running-agents.md).
   and charges that provider's $2 ledger; the container never sees the key.
   See [models and budget](guide/models-and-budget.md).
 - `--workspace` is mounted at `/workspace` through a policy-controlled
-  filesystem, including access made by shell commands or the agent's own
-  code. Confirmed gaps in symlink traversal and new bind-alias destinations
-  currently limit this enforcement; use disposable, non-sensitive evaluation
-  workspaces. Rule paths refer to
-  `/workspace/...`. See
-  [workspace access and command rules](guide/workspace-and-commands.md).
+  filesystem for shell commands and agent code, with rule paths under
+  `/workspace/...`. Enforcement covers visible mount-table bind aliases and
+  non-cyclic in-workspace symlinks within bounded scan limits. Keep host
+  mounts stable and use disposable, non-sensitive evaluation workspaces. For
+  overlapping local-only workspaces, register the containing workspace before
+  narrower sessions read data, re-register after upgrades or link changes, or
+  classify the target directly in the narrower root. See
+  [filesystem alias limits](guide/workspace-and-commands.md#filesystem-alias-limits)
+  and [local-only data](guide/workspace-and-commands.md#local-only-data).
 - Shell commands, file changes and tool calls are decided on
   `$GF_HOME/run/approval.sock`, so rule changes and "Ask me" in the web UI
   apply to the next call. Anything but a clean ALLOW is declined.
