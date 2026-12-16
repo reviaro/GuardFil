@@ -20,15 +20,22 @@ Website enforcement has real TLS upstream tests in
 URL ambiguity checks are in `internal/approval/website_rules_test.go`. The
 scripted Codex and Claude runtime suites also run with the UI omitted.
 
-For the shipped Python agent, run this additional test with Docker and the
-pinned executor image available:
+For the shipped Python agent, run this additional test with Docker, the pinned
+executor image, and FUSE 3 (`user_allow_other` enabled in `/etc/fuse.conf`)
+available. Build the `guardfil-workspace` helper and point
+`GUARDFIL_WORKSPACE_BIN` at it so local runs can inspect symlink aliases and
+mount mediated views.
 
 ```sh
-python3 -B devenv/headless-e2e/python_runtime.py /tmp/guardfil
+go build -o /tmp/guardfil-workspace ./cmd/guardfil-workspace
+GUARDFIL_WORKSPACE_BIN=/tmp/guardfil-workspace python3 -B devenv/headless-e2e/python_runtime.py /tmp/guardfil
 ```
 
 It invokes `guardfil-local.sh run-agent --runtime python` with a scripted
-neutral model broker. The real networkless executor performs an allowed note
-write and read; a blocked write must leave no file. It verifies decisions and
-session cleanup. This test also runs in the CI executor job. The broker override
-serves only local scripted replies and never reads provider credentials.
+neutral model broker over a mediated FUSE workspace. The real networkless
+executor runs an allowed note write and read, confirms a blocked write leaves
+no file, checks raw workspace and shell boundaries, and verifies decisions and
+session cleanup. It also checks overlapping-workspace local-only symlink
+privacy across registered parent and narrower FUSE views. This test runs in the
+CI executor job. The broker override serves only local scripted replies and
+never reads provider credentials.

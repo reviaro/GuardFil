@@ -55,6 +55,53 @@ def broker():
             time.sleep(1)
 
 
+def check_overlapping_symlink_privacy(root, owner_socket, check):
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    from deployments.local import gfbin
+    from deployments.local.agent_session import AgentSession, _UnixHTTPConnection, host_path
+    from deployments.local.workspace import WorkspaceMount
+
+    def cloud_status(session_id):
+        conn = _UnixHTTPConnection(str(owner_socket), timeout=10)
+        try:
+            conn.request("GET", f"/sessions/{session_id}/cloud")
+            resp = conn.getresponse()
+            return resp.status, resp.read().decode("utf-8", errors="replace").strip()
+        finally:
+            conn.close()
+
+    parent = root / "overlap"
+    team = parent / "team"
+    for sub in ("public", "private"):
+        (team / sub).mkdir(mode=0o700, parents=True)
+    (team / "public/readme.txt").write_text("public-info")
+    (team / "private/secret.txt").write_text("top-secret")
+    (parent / "reports").symlink_to("team/private")
+
+    with AgentSession(str(owner_socket), None, workspace=parent) as parent_session:
+        parent_code, _ = cloud_status(parent_session.session_id)
+        check("Unread parent workspace session stays cloud-eligible", parent_code == 204)
+
+    ws_bin = gfbin.workspace_bin(root)
+    with AgentSession(str(owner_socket), None, workspace=team) as team_session:
+        sock = Path(host_path(root, team_session.approval_socket))
+        mount = WorkspaceMount(ws_bin, team, sock, "/workspace")
+        try:
+            view = mount.start()
+            check("Narrower workspace reads unrelated public file",
+                  (view / "public/readme.txt").read_text() == "public-info")
+            pub_code, _ = cloud_status(team_session.session_id)
+            check("Unrelated read in narrower workspace leaves cloud eligible", pub_code == 204)
+            check("Narrower workspace reads symlink target directly",
+                  (view / "private/secret.txt").read_text() == "top-secret")
+            sec_code, sec_body = cloud_status(team_session.session_id)
+            check("Direct target read in narrower workspace triggers LOCAL_ONLY_SESSION",
+                  sec_code == 403 and "LOCAL_ONLY_SESSION" in sec_body)
+        finally:
+            mount.stop()
+
+
 def main(binary):
     from run import port, write, check
     with tempfile.TemporaryDirectory(prefix="gfpr-", dir="/tmp") as tmp:
@@ -65,6 +112,7 @@ def main(binary):
 tenant_id: synthetic
 revision: 1
 default: deny
+local_only_paths: [/workspace/reports/**]
 rules:
   - id: workspace-access
     effect: allow
@@ -184,6 +232,7 @@ print("RAW_WORKSPACE_BOUNDARY_PASSED")
                 check("Python session stops its executor", not any(subprocess.check_output(
                     ["docker", "ps", "-aq", "--filter", "label=guardfil.run-agent=" + session.name], env=env, text=True).strip()
                     for session in (root / "sessions").iterdir()))
+                check_overlapping_symlink_privacy(root, root / "run/owner.sock", check)
             finally:
                 server.terminate()
                 server.wait(timeout=10)

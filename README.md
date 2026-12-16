@@ -14,9 +14,9 @@ these controls cover.
   GuardFil's broker, which holds the key and enforces a spending limit.
 - **Documentation:** Full user and operator guide in [docs/guide/](docs/guide/README.md).
 
-> **Alpha: [`v0.1.0-alpha.6`](https://github.com/reviaro/GuardFil/releases/tag/v0.1.0-alpha.6).**
+> **Alpha: [`v0.1.0-alpha.7`](https://github.com/reviaro/GuardFil/releases/tag/v0.1.0-alpha.7).**
 > Linux with Docker, for one person on one machine. Install from source using
-> the tagged quickstart below. See the [release notes](docs/releases/v0.1.0-alpha.6.md)
+> the tagged quickstart below. See the [release notes](docs/releases/v0.1.0-alpha.7.md)
 > and [limits](#limits) before relying on it. Report vulnerabilities privately: [SECURITY.md](SECURITY.md).
 > Licensed under the [GNU AGPL v3](LICENSE).
 
@@ -43,7 +43,7 @@ agents do not start: there is no fallback to the raw folder. See
 **1. Get GuardFil and set it up** (once):
 
 ```sh
-git clone --branch v0.1.0-alpha.6 --single-branch https://github.com/reviaro/GuardFil.git
+git clone --branch v0.1.0-alpha.7 --single-branch https://github.com/reviaro/GuardFil.git
 cd GuardFil
 deployments/local/guardfil-local.sh init --ui active
 ```
@@ -194,14 +194,14 @@ for the owner protocol.
 
 ## Evidence
 
-- Release verification covered
+- Earlier alpha release verification recorded baseline counts of
   **155 browser and restart checks**, **32 headless checks**, **32 filesystem
   tests** on real FUSE mounts (plus nested/bind mount checks and **5 real
   Docker bind-mount admission checks**), **146 Python unit tests**,
   deterministic Go ledger fault-injection tests, and **11 Python-runtime
   checks** in the real executor, including saved rules surviving restart and
-  working without the UI.
-  These are bounded checks, not exhaustive browser or input coverage.
+  working without the UI. Later alpha updates added further regression
+  checks. These are bounded checks, not exhaustive browser or input coverage.
 - An escape suite (27 attempts: network, relay, host, GuardFil's own state
   and secrets) runs in CI against a real executor, and every attempt must
   fail.
@@ -212,7 +212,7 @@ for the owner protocol.
 - Hosted CI runs three jobs on every commit: verification, executor and
   native-agent checks (including real nested mounts and real Docker bind
   admission), and the clean-runner quickstart. See the
-  [release notes](docs/releases/v0.1.0-alpha.6.md#verification) for details.
+  [release notes](docs/releases/v0.1.0-alpha.7.md#verification) for details.
 - Live Ubuntu 24.04 alpha testing verified 7/7 boundary controls on a live
   service/executor and a live Claude Code task inside the workspace; other
   Linux distributions remain untested.
@@ -225,8 +225,15 @@ for the owner protocol.
 - Readable data can reach the model provider unless you mark its paths
   **Local-only files** in Policy. After access, that session's cloud requests
   and external tool calls stop, and its workspace outputs must remain in
-  local-only paths. This also stops cloud-driven agent turns; it does not
-  switch to a local model. See [local-only data](docs/guide/workspace-and-commands.md#local-only-data).
+  local-only paths. This also stops cloud-driven agent turns and does not
+  switch to a local model. For overlapping workspace roots, registering a
+  containing workspace through the trusted launcher saves its storage mounts
+  and in-workspace symlink aliases so link rules also protect direct target
+  reads from registered narrower roots after the parent session ends or
+  GuardFil restarts. Unregistered roots, legacy saved views, and symlinks
+  changed since the last registration are not covered until registered. See
+  [local-only data](docs/guide/workspace-and-commands.md#local-only-data) for
+  setup steps and limits.
 - Filesystem alias checks cover hard links, visible bind aliases and
   non-cyclic in-workspace symlinks (refusing cycle-bearing directory symlinks,
   `..` after normal relative-link components, and failing closed above 1,024

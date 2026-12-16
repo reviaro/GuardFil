@@ -6,6 +6,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -208,7 +209,7 @@ class SessionTest(unittest.TestCase):
             rc.parse_args(["--workspace", "/tmp", "--once"])
 
     def test_optional_gateway_socket_and_transcript(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             base = Path(tmp)
             sock_path = base / "gw.sock"
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -227,6 +228,7 @@ class SessionTest(unittest.TestCase):
             # Omitted gateway_socket leaves mounts and env unchanged
             (base / "codex").write_bytes(b"#!/bin/sh\n")
             s_none = rc.Session(base, base, 4, base, out=lambda m: None)
+            stack.callback(s_none.stop)
             spec_none = s_none.build_agent_spec(base / "ch", base / "cfg.toml")
             self.assertNotIn("GUARDFIL_GATEWAY_SOCKET", spec_none.env)
             self.assertFalse(any(m.target == "/run/guardfil/gateway.sock" for m in spec_none.mounts))
@@ -237,6 +239,7 @@ class SessionTest(unittest.TestCase):
             self.assertEqual(a.gateway_socket, sock_path.resolve())
             self.assertEqual(a.transcript, str(base / "t.jsonl"))
             s_gw = rc.Session(base, base, 4, base, out=lambda m: None, gateway_socket=a.gateway_socket)
+            stack.callback(s_gw.stop)
             spec_gw = s_gw.build_agent_spec(base / "ch", base / "cfg.toml")
             self.assertEqual(spec_gw.env.get("GUARDFIL_GATEWAY_SOCKET"), "/run/guardfil/gateway.sock")
             gw_mounts = [m for m in spec_gw.mounts if m.target == "/run/guardfil/gateway.sock"]
@@ -260,7 +263,7 @@ class SessionTest(unittest.TestCase):
     def test_gateway_from_gf_home_is_mounted_with_token(self):
         # guardfil-local.sh gateway runs the gateway on $GF_HOME/run/gateway.sock;
         # run-agent mounts it without --gateway-socket and passes the agent token.
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             home = Path(tmp)
             (home / "codex").write_bytes(b"#!/bin/sh\n")
             (home / "run").mkdir()
@@ -273,6 +276,7 @@ class SessionTest(unittest.TestCase):
             srv.bind(str(home / "run" / "gateway.sock"))
             self.addCleanup(srv.close)
             s = rc.Session(home, home, 4, home, out=lambda m: None)
+            stack.callback(s.stop)
             spec = s.build_agent_spec(home / "ch", home / "cfg.toml")
             self.assertEqual(spec.env.get("GUARDFIL_GATEWAY_SOCKET"), "/run/guardfil/gateway.sock")
             self.assertEqual(spec.env.get("GUARDFIL_GATEWAY_TOKEN"), "tok-123")
@@ -301,7 +305,7 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(seen[1]["method"], "turn/completed")
 
     def test_codex_runtime_allowlist(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             base = Path(tmp)
             ws = base / "ws"
             ws.mkdir()
@@ -322,6 +326,7 @@ class SessionTest(unittest.TestCase):
             (bin_dir / "unrelated-neighbor").write_bytes(b"extra")
 
             s_ok = rc.Session(ws, gf_home, 4, bin_dir, out=lambda m: None)
+            stack.callback(s_ok.stop)
             spec = s_ok.build_agent_spec(base / "ch", base / "cfg.toml")
             runtime_bin = next(m.source for m in spec.mounts if m.target == "/usr/local/bin")
             self.assertEqual(

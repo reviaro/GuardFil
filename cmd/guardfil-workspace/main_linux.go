@@ -3,6 +3,8 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -18,7 +20,26 @@ func main() {
 	socket := flag.String("socket", "", "session approval socket")
 	virtual := flag.String("virtual-root", "/workspace", "workspace path seen by the agent")
 	other := flag.Bool("allow-other", true, "allow Docker's daemon to bind the mount (needs user_allow_other in /etc/fuse.conf)")
+	describeAliases := flag.Bool("describe-aliases", false, "print validated in-workspace symlink aliases as JSON and exit")
 	flag.Parse()
+	if *describeAliases {
+		if *source == "" || *mount != "" || *socket != "" || flag.NArg() != 0 {
+			flag.Usage()
+			os.Exit(2)
+		}
+		aliases, err := workspacefs.DescribeAliases(context.Background(), *source, *virtual)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "workspace aliases:", err)
+			os.Exit(1)
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(aliases); err != nil {
+			fmt.Fprintln(os.Stderr, "workspace aliases:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if *source == "" || *mount == "" || *socket == "" || flag.NArg() != 0 {
 		flag.Usage()
 		os.Exit(2)

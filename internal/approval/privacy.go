@@ -52,7 +52,7 @@ func (s *Service) privacyDecision(ctx context.Context, raw, pol []byte, target s
 	a.refreshPrivacyLocked(snapshot)
 	for _, p := range in.ReadPaths {
 		a.hasRead = true
-		if s.localOnly(snapshot, a.scope, p) {
+		if s.localOnlyForRead(snapshot, a.scope, p) {
 			a.localOnly = true
 		}
 	}
@@ -64,7 +64,7 @@ func (s *Service) privacyDecision(ctx context.Context, raw, pol []byte, target s
 	// copy/encode -> shared public file -> second cloud session route without
 	// relying on content matching or an agent-supplied disclosure flag.
 	for _, p := range in.WritePaths {
-		if !s.localOnly(snapshot, a.scope, p) {
+		if !s.localOnlyForWrite(snapshot, a.scope, p) {
 			return BlockedOutput("LOCAL_ONLY_OUTPUT_REQUIRED", out.PolicyDigest, out.ActionDigest, out.RuleIDs)
 		}
 	}

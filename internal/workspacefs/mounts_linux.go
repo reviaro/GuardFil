@@ -10,22 +10,39 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func isStorageFilesystemType(fsType int64) bool {
+	switch fsType {
+	case unix.EXT4_SUPER_MAGIC, unix.XFS_SUPER_MAGIC, unix.BTRFS_SUPER_MAGIC,
+		unix.TMPFS_MAGIC, unix.OVERLAYFS_SUPER_MAGIC, unix.NFS_SUPER_MAGIC,
+		unix.CIFS_SUPER_MAGIC, unix.SMB2_SUPER_MAGIC, unix.F2FS_SUPER_MAGIC, unix.RAMFS_MAGIC:
+		return true
+	default:
+		return false
+	}
+}
+
+// checkStorageFilesystem distinguishes Fstatfs I/O failures from confirmed
+// unsupported filesystem types so callers only prune verified non-storage mounts.
+func checkStorageFilesystem(fd int) (bool, error) {
+	var st unix.Statfs_t
+	if err := unix.Fstatfs(fd, &st); err != nil {
+		return false, err
+	}
+	return isStorageFilesystemType(int64(st.Type)), nil
+}
+
 // Ordinary storage mounts can be mediated. Kernel API filesystems and other
 // FUSE servers are excluded: their apparent regular files can expose host
 // process state or re-enter this mediator instead of behaving like storage.
 func storageFilesystem(fd int) error {
-	var st unix.Statfs_t
-	if err := unix.Fstatfs(fd, &st); err != nil {
+	supported, err := checkStorageFilesystem(fd)
+	if err != nil {
 		return err
 	}
-	switch st.Type {
-	case unix.EXT4_SUPER_MAGIC, unix.XFS_SUPER_MAGIC, unix.BTRFS_SUPER_MAGIC,
-		unix.TMPFS_MAGIC, unix.OVERLAYFS_SUPER_MAGIC, unix.NFS_SUPER_MAGIC,
-		unix.CIFS_SUPER_MAGIC, unix.SMB2_SUPER_MAGIC, unix.F2FS_SUPER_MAGIC, unix.RAMFS_MAGIC:
-		return nil
-	default:
+	if !supported {
 		return syscall.EACCES
 	}
+	return nil
 }
 
 var mountEscapes = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)

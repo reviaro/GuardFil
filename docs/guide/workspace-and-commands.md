@@ -121,8 +121,10 @@ hard-linked file in a raw mount is refused, whether or not it is linked to the
 workspace. A launcher that is killed leaves its copied executables in the
 session directory under `sessions/`; the next Codex or Claude Code launch
 removes them once no container of that session remains. Keep runtime and
-session directories dedicated to their purpose. Bind mounts and symlinks are
-rescanned for each mediated namespace operation. This version is an alpha:
+session directories dedicated to their purpose. Within one mounted view, bind
+mounts and symlinks are rescanned on each mediated namespace operation.
+Cross-workspace local-only symlink protection uses the registration snapshot
+described in [Local-only data](#local-only-data). This version is an alpha, so
 use disposable, non-sensitive workspaces while evaluating it.
 
 ## Local-only data
@@ -158,32 +160,55 @@ disclosure; it cannot recall bytes already sent to a provider.
 Filesystem lookups and directory listings also count as reads, so examining
 a classified entry can engage protection before its file contents are read.
 
-The host launcher binds each session to its storage mappings. Once registered,
-these mappings preserve classification across parent/child workspace roots
-and bind aliases; they survive session deletion and service restart in
-`state/workspace-privacy.json`. Changing the privacy list conservatively keeps
-already-reading sessions local. Registering a new overlapping workspace can
-do the same, because it can introduce a protected name for data already read.
-Mappings are limited to 256 per view and 1,024 distinct views per service.
-Configure privacy against the intended workspace before accessing its data.
+For overlapping workspace roots, register the containing workspace with its
+symlinks in place before any narrower session reads data. For example, if
+`/workspace/reports` links to `/workspace/team/private` and
+`/workspace/reports/**` is marked local-only, start a session on the containing
+workspace first. A fresh session rooted at `team` stays cloud-eligible while
+reading an unrelated file such as `/workspace/public/readme.txt` alone, and
+becomes local-only once it reads `/workspace/private/secret.txt` directly, even
+after the parent session is deleted or GuardFil restarts.
 
-When you use overlapping workspaces, add a local-only rule for the target's
-real path under `/workspace` in the registered containing workspace. Keep any
-rule you already have for its symlink. For example, if `/workspace/reports`
-links to `/workspace/team/private`, add `/workspace/team/private/**` to
-**Local-only files**. Register the containing workspace before the narrower
-session accesses any data. If the narrower workspace can run first, add a
-rule for its own view of the real path too. For example, with `team` as the
-workspace root, that rule is `/workspace/private/**`. A narrower workspace
-can see the target without seeing the symlink in its parent. Use one stable
-workspace root when you cannot establish these mappings.
+Inside one mounted view, `guardfil-workspace` checks hard links, visible bind
+aliases, and non-cyclic in-workspace symlinks live on each mediated operation.
+Across separate overlapping roots where a narrower view cannot see a parent
+symlink, GuardFil uses saved cross-workspace evidence. When registering a
+session over the owner socket, the trusted host launcher submits host-inspected
+storage mounts and bounded non-cyclic in-workspace symlink aliases, persisted
+in `state/workspace-privacy.json`. Direct target reads from a registered
+narrower view match against those saved views and their recorded aliases.
+Updating the privacy list or registering an overlapping workspace keeps active
+sessions that already read overlapping data local, though bytes already sent to
+a provider cannot be recalled.
 
-Keep the host source's mount topology stable during a run; restart affected
+- **Registration order and unregistered paths.** Unregistered roots have no
+  cross-workspace mapping. Before any containing workspace has been registered,
+  classify the target path in the narrower view (such as
+  `/workspace/private/**`) if that narrower workspace may run first.
+- **Upgrades and changed symlinks.** Legacy entries in
+  `state/workspace-privacy.json` saved before this release lack symlink
+  aliases, and saved aliases do not track links added or retargeted between
+  registrations. After running `guardfil-local.sh up` on an upgrade, or after
+  adding or changing symlinks, re-register the containing workspace before
+  relying on link rules from narrower roots, or classify the target path
+  directly in a registered view.
+- **Retained prior layouts and bounds.** GuardFil retains each distinct saved
+  mount and symlink layout in `state/workspace-privacy.json` across session
+  deletions, later registrations, and restarts so earlier targets are not
+  silently declassified. Each view allows up to 256 mounts and 512 symlink
+  aliases. The service stores up to 1,024 distinct views and accepts up to 256
+  KiB per JSON owner request. Escaping and cycle-bearing symlinks are excluded
+  from saved aliases. Launch alias inspection stops above 16,384 directories or
+  30 seconds. Launch fails closed on unreadable storage or large registrations
+  even before local-only rules are configured.
+
+Keep the host source's mount topology stable during a run and restart affected
 runs after host mount changes. The host and owner socket remain trusted.
-Privacy enforcement requires the shipped session-bound launchers and brokers;
-a custom or standalone broker without that binding is outside this guarantee.
-The owner socket, session identifier and real provider credentials stay on
-the host. Missing sessions or an unreachable decision service block cloud use.
+Privacy enforcement requires the shipped session-bound launchers and brokers,
+and a custom or standalone launcher or broker without that binding is outside
+this guarantee. The owner socket, session identifier, and real provider
+credentials stay on the host. Missing sessions or an unreachable decision
+service block cloud use.
 
 ## Exact commands and prefixes
 

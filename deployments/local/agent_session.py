@@ -82,11 +82,21 @@ def read_approver_socket(gf_home: Path) -> str:
 class AgentSession:
     """Manages an agent session over GuardFil's owner (approver) socket."""
 
-    def __init__(self, approver_socket: str, agent_name: Optional[str], timeout: float = 10.0, workspace: Optional[Path] = None):
+    def __init__(
+        self,
+        approver_socket: str,
+        agent_name: Optional[str],
+        timeout: float = 10.0,
+        workspace: Optional[Path] = None,
+        workspace_binary: Optional[Path] = None,
+        gf_home: Optional[Path] = None,
+    ):
         self.approver_socket = approver_socket
         self.agent_name = agent_name
         self.timeout = timeout
         self.workspace = workspace
+        self.workspace_binary = workspace_binary
+        self.gf_home = gf_home
         self.session_id: Optional[str] = None
         self.principal: Optional[str] = None
         self.approval_socket: Optional[str] = None
@@ -100,8 +110,15 @@ class AgentSession:
             # The agent cannot request it through its approval socket.
             identity["workspace_mediated"] = True
             if self.workspace is not None:
-                from deployments.local.workspace_scope import workspace_scope
-                identity["workspace"] = workspace_scope(self.workspace)
+                if __package__:
+                    from .workspace_scope import workspace_scope
+                else:
+                    from workspace_scope import workspace_scope
+                identity["workspace"] = workspace_scope(
+                    self.workspace,
+                    workspace_binary=self.workspace_binary,
+                    gf_home=self.gf_home,
+                )
             body = json.dumps(identity).encode("utf-8")
             conn.request("POST", "/sessions", body=body, headers={"Content-Type": "application/json"})
             resp = conn.getresponse()

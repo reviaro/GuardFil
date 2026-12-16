@@ -41,7 +41,13 @@ class MockOwnerServer:
                     agent = body.get("agent")
                     owner.session_counter += 1
                     sess_id = f"sess{owner.session_counter:04d}"
-                    owner.created.append({"session": sess_id, "agent": agent, "default": body.get("default", False)})
+                    owner.created.append({
+                        "session": sess_id,
+                        "agent": agent,
+                        "default": body.get("default", False),
+                        "workspace_mediated": body.get("workspace_mediated", False),
+                        "workspace": body.get("workspace"),
+                    })
                     reply = {
                         "session": sess_id,
                         "principal": "codex-agent" if body.get("default") else f"agent.{agent}",
@@ -136,6 +142,37 @@ class AgentSessionClientTest(unittest.TestCase):
         sess.close()
         self.assertIn("sess0001", self.mock.deleted)
 
+    def test_open_with_workspace_sends_mounts_and_symlink_aliases(self):
+        with tempfile.TemporaryDirectory() as ws_dir:
+            root = Path(ws_dir)
+            ws = root / "ws"
+            ws.mkdir()
+            helper = root / "guardfil-workspace"
+            helper.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" != "--describe-aliases" ] || [ "$2" != "--source" ]; then exit 2; fi\n'
+                """printf '[{"virtual":"/workspace/reports","target":"/workspace/team/private","directory":true}]\\n'\n"""
+            )
+            os.chmod(helper, 0o700)
+            with AgentSession(self.owner_sock, "ws-bot", workspace=ws, workspace_binary=helper) as sess:
+                self.assertEqual(sess.principal, "agent.ws-bot")
+            self.assertEqual(len(self.mock.created), 1)
+            payload = self.mock.created[0]
+            self.assertTrue(payload["workspace_mediated"])
+            self.assertEqual(payload["workspace"]["mounts"][0]["virtual"], "/workspace")
+            self.assertEqual(
+                payload["workspace"]["aliases"],
+                [{"virtual": "/workspace/reports", "target": "/workspace/team/private", "directory": True}],
+            )
+
+    def test_open_with_workspace_fails_closed_without_helper(self):
+        with tempfile.TemporaryDirectory() as ws_dir:
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("GUARDFIL_WORKSPACE_BIN", None)
+                with self.assertRaises(RuntimeError):
+                    AgentSession(self.owner_sock, "ws-bot", workspace=Path(ws_dir)).open()
+            self.assertEqual(len(self.mock.created), 0)
+
     def test_context_manager(self):
         with AgentSession(self.owner_sock, "ctx-bot") as sess:
             self.assertEqual(sess.principal, "agent.ctx-bot")
@@ -204,6 +241,11 @@ class RuntimeAgentCleanupTest(unittest.TestCase):
         cfg_dir = self.home / "config"
         cfg_dir.mkdir(parents=True)
         (cfg_dir / "guardfil.yaml").write_text(f"approval:\n  approver_socket: {self.owner_sock}\n")
+        bin_dir = self.home / "bin"
+        bin_dir.mkdir(parents=True)
+        helper = bin_dir / "guardfil-workspace"
+        helper.write_text("#!/bin/sh\nprintf '[]\\n'\n")
+        os.chmod(helper, 0o700)
 
     def tearDown(self):
         self.mock.close()

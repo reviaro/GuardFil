@@ -455,7 +455,9 @@ class Session:
         try:
             try:
                 approver_sock = read_approver_socket(self.gf_home)
-                self.agent_session = AgentSession(approver_sock, self.agent, workspace=self.workspace)
+                self.agent_session = AgentSession(
+                    approver_sock, self.agent, workspace=self.workspace, gf_home=self.gf_home
+                )
                 self.agent_session.open()
             except (RuntimeError, OSError) as error:
                 raise RunError(str(error)) from error

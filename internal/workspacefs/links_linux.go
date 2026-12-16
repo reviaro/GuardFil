@@ -2,11 +2,14 @@ package workspacefs
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
@@ -45,30 +48,52 @@ func (w *Workspace) getSymlinks(ctx context.Context) ([]symlinkInfo, error) {
 	return syms, nil
 }
 
+// isExcludedNonStorageMount reports whether rel is a known mount point confirmed
+// by Fstatfs to be an unsupported non-storage filesystem. Open or Fstatfs I/O
+// errors return false so callers fail closed instead of pruning.
+func (w *Workspace) isExcludedNonStorageMount(rel string, dirOnly bool) bool {
+	if rel == "." || !w.mountRoots[rel] {
+		return false
+	}
+	flags := unix.O_PATH | unix.O_CLOEXEC | unix.O_NOFOLLOW
+	if dirOnly {
+		flags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW
+	}
+	rawFD, openErr := unix.Openat2(w.fd, rel, &unix.OpenHow{
+		Flags:   uint64(flags),
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS,
+	})
+	if openErr != nil {
+		return false
+	}
+	supported, fsErr := checkStorageFilesystem(rawFD)
+	unix.Close(rawFD)
+	return fsErr == nil && !supported
+}
+
 func (w *Workspace) scanSymlinks(ctx context.Context) ([]symlinkInfo, error) {
+	return w.scanSymlinksBounded(ctx, 0, 0, false)
+}
+
+func (w *Workspace) scanSymlinksBounded(ctx context.Context, maxDirs, maxSymlinks int, strict bool) ([]symlinkInfo, error) {
 	var symlinks []symlinkInfo
 	ancestors := map[objectID]bool{}
+	dirs := 0
 	var walk func(string) error
 	walk = func(rel string) error {
 		if ctx.Err() != nil {
 			return syscall.EINTR
 		}
+		if maxDirs > 0 {
+			dirs++
+			if dirs > maxDirs {
+				return fmt.Errorf("workspace exceeds %d directories while preparing privacy controls", maxDirs)
+			}
+		}
 		fd, err := w.open(rel, unix.O_RDONLY|unix.O_DIRECTORY)
 		if err != nil {
-			if rel != "." && w.mountRoots[rel] {
-				// Prune subtrees that are mount points of explicitly excluded/non-storage filesystems
-				// (using the workspace mount table and existing storage classification).
-				rawFD, openErr := unix.Openat2(w.fd, rel, &unix.OpenHow{
-					Flags:   uint64(unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW),
-					Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS,
-				})
-				if openErr == nil {
-					isStorage := storageFilesystem(rawFD) == nil
-					unix.Close(rawFD)
-					if !isStorage {
-						return nil // prune excluded non-storage mount point without authorizing contents
-					}
-				}
+			if w.isExcludedNonStorageMount(rel, true) {
+				return nil // prune excluded non-storage mount point without authorizing contents
 			}
 			return err
 		}
@@ -99,7 +124,14 @@ func (w *Workspace) scanSymlinks(ctx context.Context) ([]symlinkInfo, error) {
 					continue
 				}
 				if typ&os.ModeSymlink != 0 {
-					if info, ok := w.inspectSymlink(ctx, name); ok {
+					info, ok, inspErr := w.inspectSymlinkMode(ctx, name, strict)
+					if inspErr != nil {
+						return inspErr
+					}
+					if ok {
+						if maxSymlinks > 0 && len(symlinks) >= maxSymlinks {
+							return fmt.Errorf("workspace contains more than %d symlink aliases", maxSymlinks)
+						}
 						symlinks = append(symlinks, info)
 					}
 					continue
@@ -112,16 +144,29 @@ func (w *Workspace) scanSymlinks(ctx context.Context) ([]symlinkInfo, error) {
 				}
 				child, openErr := w.open(name, unix.O_PATH)
 				if openErr != nil {
+					if strict && !w.isExcludedNonStorageMount(name, false) {
+						return openErr
+					}
 					continue
 				}
 				var st unix.Stat_t
 				statErr := unix.Fstat(child, &st)
 				unix.Close(child)
 				if statErr != nil {
+					if strict {
+						return statErr
+					}
 					continue
 				}
 				if st.Mode&syscall.S_IFMT == syscall.S_IFLNK {
-					if info, ok := w.inspectSymlink(ctx, name); ok {
+					info, ok, inspErr := w.inspectSymlinkMode(ctx, name, strict)
+					if inspErr != nil {
+						return inspErr
+					}
+					if ok {
+						if maxSymlinks > 0 && len(symlinks) >= maxSymlinks {
+							return fmt.Errorf("workspace contains more than %d symlink aliases", maxSymlinks)
+						}
 						symlinks = append(symlinks, info)
 					}
 				} else if st.Mode&syscall.S_IFMT == syscall.S_IFDIR {
@@ -142,29 +187,75 @@ func (w *Workspace) scanSymlinks(ctx context.Context) ([]symlinkInfo, error) {
 }
 
 func (w *Workspace) inspectSymlink(ctx context.Context, name string) (symlinkInfo, bool) {
+	info, ok, _ := w.inspectSymlinkMode(ctx, name, false)
+	return info, ok
+}
+
+func (w *Workspace) readSymlinkTarget(fd int, rel string, strict bool) (string, bool, error) {
+	buf := make([]byte, 4096)
+	size, err := unix.Readlinkat(fd, "", buf)
+	if err != nil {
+		if strict {
+			return "", false, err
+		}
+		return "", false, nil
+	}
+	if size == len(buf) {
+		if strict {
+			return "", false, errors.New("workspace symlink target exceeds 4096 bytes")
+		}
+		return "", false, nil
+	}
+	rawTarget := string(buf[:size])
+	if strict && !utf8.ValidString(rawTarget) {
+		return "", false, errors.New("workspace symlink target is not valid UTF-8")
+	}
+	target, err := w.linkTarget(rel, rawTarget)
+	if err != nil {
+		// Escaping or semantic dot-dot links return bare syscall.EACCES and are
+		// refused on traversal by the mediator; unexpected errors (such as
+		// os.Readlink I/O failures wrapped in *os.PathError) fail closed in strict mode.
+		if strict && err != syscall.EACCES {
+			return "", false, err
+		}
+		return "", false, nil
+	}
+	return target, true, nil
+}
+
+func (w *Workspace) inspectSymlinkMode(ctx context.Context, name string, strict bool) (symlinkInfo, bool, error) {
+	if strict && !utf8.ValidString(name) {
+		return symlinkInfo{}, false, errors.New("workspace contains non-UTF-8 symlink path")
+	}
 	fd, err := w.open(name, unix.O_PATH)
 	if err != nil {
-		return symlinkInfo{}, false
+		if strict && !w.isExcludedNonStorageMount(name, false) {
+			return symlinkInfo{}, false, err
+		}
+		return symlinkInfo{}, false, nil
 	}
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
 		unix.Close(fd)
-		return symlinkInfo{}, false
+		if strict {
+			return symlinkInfo{}, false, err
+		}
+		return symlinkInfo{}, false, nil
 	}
-	buf := make([]byte, 4096)
-	size, err := unix.Readlinkat(fd, "", buf)
+	target, ok, err := w.readSymlinkTarget(fd, name, strict)
 	unix.Close(fd)
-	if err != nil || size == len(buf) {
-		return symlinkInfo{}, false
+	if err != nil || !ok {
+		return symlinkInfo{}, false, err
 	}
-	target, err := w.linkTarget(name, string(buf[:size]))
-	if err != nil {
-		return symlinkInfo{}, false
-	}
-	return w.resolveSymlink(ctx, name, target, &st)
+	return w.resolveSymlinkMode(ctx, name, target, &st, strict)
 }
 
 func (w *Workspace) resolveSymlink(ctx context.Context, linkPath, target string, initialStat *unix.Stat_t) (symlinkInfo, bool) {
+	info, ok, _ := w.resolveSymlinkMode(ctx, linkPath, target, initialStat, false)
+	return info, ok
+}
+
+func (w *Workspace) resolveSymlinkMode(ctx context.Context, linkPath, target string, initialStat *unix.Stat_t, strict bool) (symlinkInfo, bool, error) {
 	initialID := statID(initialStat)
 	hops := 0
 
@@ -173,21 +264,39 @@ func (w *Workspace) resolveSymlink(ctx context.Context, linkPath, target string,
 	var resolvedID objectID
 	resolvedDir := true
 
-	cfd, err := w.open(resolved, unix.O_PATH)
-	if err == nil {
-		var cst unix.Stat_t
-		if unix.Fstat(cfd, &cst) == nil {
-			resolvedID = statID(&cst)
-			resolvedDir = (cst.Mode&syscall.S_IFMT == syscall.S_IFDIR)
+	statResolved := func(rel string) error {
+		cfd, err := w.open(rel, unix.O_PATH)
+		if err != nil {
+			if strict {
+				return err
+			}
+			return nil
 		}
+		var cst unix.Stat_t
+		statErr := unix.Fstat(cfd, &cst)
 		unix.Close(cfd)
+		if statErr != nil {
+			if strict {
+				return statErr
+			}
+			return nil
+		}
+		resolvedID = statID(&cst)
+		resolvedDir = (cst.Mode&syscall.S_IFMT == syscall.S_IFDIR)
+		return nil
+	}
+	if err := statResolved(resolved); err != nil {
+		return symlinkInfo{}, false, err
 	}
 
 	remaining := strings.Split(target, "/")
 
 	for len(remaining) > 0 {
 		if ctx.Err() != nil {
-			return symlinkInfo{}, false
+			if strict {
+				return symlinkInfo{}, false, ctx.Err()
+			}
+			return symlinkInfo{}, false, nil
 		}
 		comp := remaining[0]
 		remaining = remaining[1:]
@@ -196,17 +305,11 @@ func (w *Workspace) resolveSymlink(ctx context.Context, linkPath, target string,
 		}
 		if comp == ".." {
 			if resolved == "." || resolved == "" {
-				return symlinkInfo{}, false
+				return symlinkInfo{}, false, nil
 			}
 			resolved = path.Dir(resolved)
-			cfd, err := w.open(resolved, unix.O_PATH)
-			if err == nil {
-				var cst unix.Stat_t
-				if unix.Fstat(cfd, &cst) == nil {
-					resolvedID = statID(&cst)
-					resolvedDir = (cst.Mode&syscall.S_IFMT == syscall.S_IFDIR)
-				}
-				unix.Close(cfd)
+			if err := statResolved(resolved); err != nil {
+				return symlinkInfo{}, false, err
 			}
 			continue
 		}
@@ -214,29 +317,38 @@ func (w *Workspace) resolveSymlink(ctx context.Context, linkPath, target string,
 		nextPath := path.Join(resolved, comp)
 		fd, err := w.open(nextPath, unix.O_PATH)
 		if err != nil {
-			if err != syscall.ENOENT || !resolvedDir {
-				return symlinkInfo{}, false
-			}
-			for _, rem := range remaining {
-				if rem == ".." {
-					return symlinkInfo{}, false
+			if err == syscall.ENOENT && resolvedDir {
+				for _, rem := range remaining {
+					if rem == ".." {
+						return symlinkInfo{}, false, nil
+					}
 				}
+				danglingParts := append([]string{comp}, remaining...)
+				return symlinkInfo{
+					link:        linkPath,
+					id:          initialID,
+					resolved:    resolved,
+					resolvedID:  resolvedID,
+					resolvedDir: resolvedDir,
+					dangling:    path.Join(danglingParts...),
+				}, true, nil
 			}
-			danglingParts := append([]string{comp}, remaining...)
-			return symlinkInfo{
-				link:        linkPath,
-				id:          initialID,
-				resolved:    resolved,
-				resolvedID:  resolvedID,
-				resolvedDir: resolvedDir,
-				dangling:    path.Join(danglingParts...),
-			}, true
+			if err == syscall.ENOTDIR || !resolvedDir || w.isExcludedNonStorageMount(nextPath, false) {
+				return symlinkInfo{}, false, nil
+			}
+			if strict {
+				return symlinkInfo{}, false, err
+			}
+			return symlinkInfo{}, false, nil
 		}
 
 		var st unix.Stat_t
 		if err := unix.Fstat(fd, &st); err != nil {
 			unix.Close(fd)
-			return symlinkInfo{}, false
+			if strict {
+				return symlinkInfo{}, false, err
+			}
+			return symlinkInfo{}, false, nil
 		}
 
 		typ := st.Mode & syscall.S_IFMT
@@ -244,17 +356,12 @@ func (w *Workspace) resolveSymlink(ctx context.Context, linkPath, target string,
 			hops++
 			if hops > 40 {
 				unix.Close(fd)
-				return symlinkInfo{}, false
+				return symlinkInfo{}, false, nil
 			}
-			buf := make([]byte, 4096)
-			size, rerr := unix.Readlinkat(fd, "", buf)
+			subTarget, ok, terr := w.readSymlinkTarget(fd, nextPath, strict)
 			unix.Close(fd)
-			if rerr != nil || size == len(buf) {
-				return symlinkInfo{}, false
-			}
-			subTarget, terr := w.linkTarget(nextPath, string(buf[:size]))
-			if terr != nil {
-				return symlinkInfo{}, false
+			if terr != nil || !ok {
+				return symlinkInfo{}, false, terr
 			}
 			subParts := strings.Split(subTarget, "/")
 			remaining = append(subParts, remaining...)
@@ -267,7 +374,7 @@ func (w *Workspace) resolveSymlink(ctx context.Context, linkPath, target string,
 		resolvedDir = (typ == syscall.S_IFDIR)
 
 		if len(remaining) > 0 && !resolvedDir {
-			return symlinkInfo{}, false
+			return symlinkInfo{}, false, nil
 		}
 	}
 
@@ -278,7 +385,7 @@ func (w *Workspace) resolveSymlink(ctx context.Context, linkPath, target string,
 		resolvedID:  resolvedID,
 		resolvedDir: resolvedDir,
 		dangling:    "",
-	}, true
+	}, true, nil
 }
 
 const (

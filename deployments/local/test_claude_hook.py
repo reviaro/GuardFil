@@ -6,7 +6,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -146,7 +146,7 @@ class ManagedSettingsTest(unittest.TestCase):
         self.assertTrue(env["ANTHROPIC_BASE_URL"].startswith("http://127.0.0.1:"))
 
     def test_optional_gateway_socket(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             base = Path(tmp)
             claude_bin = base / "claude"
             claude_bin.write_text("#!/bin/sh\n")
@@ -164,6 +164,7 @@ class ManagedSettingsTest(unittest.TestCase):
                     rcl.Session(base, base, 4, claude_bin, out=lambda m: None, gateway_socket=Path(bad))
 
             s_none = rcl.Session(base, base, 4, claude_bin, out=lambda m: None)
+            stack.callback(s_none.stop)
             spec_none = s_none.build_agent_spec("hi", 4, base / "h", base / "s.json", base / "a.sock")
             self.assertNotIn("GUARDFIL_GATEWAY_SOCKET", spec_none.env)
             # Claude Code may use only the MCP servers GuardFil configured (none here),
@@ -176,6 +177,7 @@ class ManagedSettingsTest(unittest.TestCase):
             a = rcl.parse_args(["--workspace", tmp, "--prompt", "hi", "--gateway-socket", str(sock_path)])
             self.assertEqual(a.gateway_socket, sock_path.resolve())
             s_gw = rcl.Session(base, base, 4, claude_bin, out=lambda m: None, gateway_socket=a.gateway_socket)
+            stack.callback(s_gw.stop)
             spec_gw = s_gw.build_agent_spec("hi", 4, base / "h", base / "s.json", base / "a.sock")
             self.assertEqual(spec_gw.env.get("GUARDFIL_GATEWAY_SOCKET"), "/run/guardfil/gateway.sock")
             gw_mounts = [m for m in spec_gw.mounts if m.target == "/run/guardfil/gateway.sock"]
@@ -184,7 +186,7 @@ class ManagedSettingsTest(unittest.TestCase):
             self.assertTrue(gw_mounts[0].writable)
 
     def test_claude_mcp_config(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             base = Path(tmp)
             claude_bin = base / "claude"
             claude_bin.write_text("#!/bin/sh\n")
@@ -203,6 +205,7 @@ class ManagedSettingsTest(unittest.TestCase):
             self.assertEqual(a.mcp[0][0], "notes")
 
             s = rcl.Session(base, base, 4, claude_bin, out=lambda m: None, mcp=a.mcp)
+            stack.callback(s.stop)
             spec = s.build_agent_spec("hi", 4, base / "h", base / "s.json", base / "a.sock")
             self.assertIn("--mcp-config", spec.command)
             mcp_mounts = [m for m in spec.mounts if m.target == "/claude_home/mcp-config.json"]

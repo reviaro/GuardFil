@@ -185,7 +185,9 @@ class Session:
     def start(self, prompt: str, max_turns: int) -> subprocess.Popen:
         try:
             approver_sock = read_approver_socket(self.gf_home)
-            self.agent_session = AgentSession(approver_sock, self.agent, workspace=self.workspace)
+            self.agent_session = AgentSession(
+                approver_sock, self.agent, workspace=self.workspace, gf_home=self.gf_home
+            )
             self.agent_session.open()
             approval_sock = Path(host_path(self.gf_home, self.agent_session.approval_socket))
             if not approval_sock.is_socket():
